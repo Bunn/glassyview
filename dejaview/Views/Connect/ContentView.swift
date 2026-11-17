@@ -52,11 +52,10 @@ struct ContentView<Session: RemoteSessionControlling,
     @State private var wakingMachineID: UUID?
     @State private var wakeRequestID: UUID?
     @State private var wakeTask: Task<Void, Never>?
-    @State private var wakeFailureMessage = ""
-    @State private var isWakeFailurePresented = false
-    @State private var glassyConnectionFailureMessage = ""
-    @State private var isGlassyConnectionFailurePresented = false
-    @State private var glassyConnectionFailureMachine: SavedMachine?
+    /// Connection failures shown inline on each saved Mac's card.
+    @State private var connectionFailures: [UUID: MachineConnectionFailure] = [:]
+    @State private var connectingMachineID: UUID?
+    @State private var failureScrollTarget: UUID?
     @State private var pictureInPictureSuspensionTask: Task<Void, Never>?
 
     private let appleScreenSharingHelpURL = URL(string: "https://support.apple.com/guide/mac-help/turn-screen-sharing-on-or-off-mh11848/mac")!
@@ -179,24 +178,6 @@ struct ContentView<Session: RemoteSessionControlling,
             }
         } message: { machine in
             Text("This removes \(machine.displayName) from your saved machines.")
-        }
-        .alert("Wake on LAN", isPresented: $isWakeFailurePresented) {
-        } message: {
-            Text(wakeFailureMessage)
-        }
-        .alert("Fast Connection", isPresented: $isGlassyConnectionFailurePresented) {
-            if let machine = glassyConnectionFailureMachine {
-                Button("Edit Machine") {
-                    glassyConnectionFailureMachine = nil
-                    edit(machine)
-                }
-            }
-
-            Button("OK", role: .cancel) {
-                glassyConnectionFailureMachine = nil
-            }
-        } message: {
-            Text(glassyConnectionFailureMessage)
         }
         .onAppear {
             AppLog.ui.info("Connect view appeared; starting nearby Mac discovery")
@@ -408,11 +389,20 @@ struct ContentView<Session: RemoteSessionControlling,
                 .ignoresSafeArea()
 
             GeometryReader { geometry in
-                ScrollView {
-                    detailContentStack(availableWidth: max(1, min(geometry.size.width, 1280) - 40))
-                }
-                .refreshable {
-                    await refreshCurrentSection()
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        detailContentStack(availableWidth: max(1, min(geometry.size.width, 1280) - 40))
+                    }
+                    .refreshable {
+                        await refreshCurrentSection()
+                    }
+                    .onChange(of: failureScrollTarget) { _, machineID in
+                        guard let machineID else { return }
+                        withAnimation(.smooth) {
+                            proxy.scrollTo(machineID, anchor: .center)
+                        }
+                        failureScrollTarget = nil
+                    }
                 }
             }
         }
@@ -482,11 +472,18 @@ struct ContentView<Session: RemoteSessionControlling,
                 SavedMachineTile(machine: machine,
                                  reachabilityStatus: reachabilityStatus(for: machine),
                                  isWaking: wakingMachineID == machine.id,
+                                 isConnecting: glassyConnectTask != nil && connectingMachineID == machine.id,
+                                 failure: connectionFailures[machine.id],
                                  connect: { connect(to: machine) },
                                  wakeAndConnect: wakeAction(for: machine),
                                  cancelWake: cancelWakeAttempt,
-                                 edit: { edit(machine) },
-                                 delete: { confirmDelete(machine) })
+                                 edit: {
+                                     clearConnectionFailure(for: machine)
+                                     edit(machine)
+                                 },
+                                 delete: { confirmDelete(machine) },
+                                 dismissFailure: { clearConnectionFailure(for: machine) })
+                .id(machine.id)
             }
 
             ForEach(filteredServices) { service in
@@ -723,6 +720,7 @@ struct ContentView<Session: RemoteSessionControlling,
 
         machineReachabilityStatuses[machine.id] = nil
         machineReachabilityEndpoints[machine.id] = nil
+        connectionFailures[machine.id] = nil
     }
 
     private func refreshMachines() {
@@ -820,8 +818,6 @@ struct ContentView<Session: RemoteSessionControlling,
             || isDeleteConfirmationPresented
             || isDeletionFailurePresented
             || isClearRecentConnectionsConfirmationPresented
-            || isWakeFailurePresented
-            || isGlassyConnectionFailurePresented
         let isConnecting = pendingConnectionMachine != nil
             || glassyConnectTask != nil
             || preparedGlassySession != nil
@@ -1040,6 +1036,7 @@ struct ContentView<Session: RemoteSessionControlling,
     private func presentVNCSession(for machine: SavedMachine, password: String) {
         cancelWakeAttempt(logCancellation: false)
         AppLog.ui.info("Presenting VNC session for \(machine.host, privacy: .public):\(machine.port, privacy: .public)")
+        connectionFailures[machine.id] = nil
         let preferences = store.contains(machine)
             ? store.sessionPreferences(for: machine)
             : SessionPreferences.default
@@ -1059,6 +1056,7 @@ struct ContentView<Session: RemoteSessionControlling,
     private func presentGlassySession(for machine: SavedMachine) {
         cancelWakeAttempt(logCancellation: false)
         AppLog.ui.info("Presenting authenticated Glassy Stream session for '\(machine.displayName, privacy: .public)'")
+        connectionFailures[machine.id] = nil
         let preferences = store.contains(machine)
             ? store.sessionPreferences(for: machine)
             : SessionPreferences.default
@@ -1090,10 +1088,7 @@ struct ContentView<Session: RemoteSessionControlling,
         case .glassyStream:
             guard FeatureFlags.isGlassyStreamEnabled else {
                 AppLog.ui.notice("Blocked Glassy Stream connection because the feature is disabled")
-                showGlassyConnectionFailure(
-                    "Fast Connection is not available in this build.",
-                    machine: machine
-                )
+                recordConnectionFailure(.fastConnectionUnavailable, for: machine)
                 return
             }
 
@@ -1130,13 +1125,11 @@ struct ContentView<Session: RemoteSessionControlling,
         )
         guard let candidate = candidates.first else {
             glassySession.reset()
-            showGlassyConnectionFailure(
-                "No address for \(machine.displayName) is available. Scan its current Glassy Desk QR code, or enter an address reachable through your local network or VPN.",
-                machine: machine
-            )
+            recordConnectionFailure(.noAddress(machineName: machine.displayName), for: machine)
             return
         }
 
+        connectingMachineID = machine.id
         glassyConnectTask = Task { @MainActor in
             guard !Task.isCancelled else { return }
             do {
@@ -1187,9 +1180,9 @@ struct ContentView<Session: RemoteSessionControlling,
                         fixedCandidate: pairingCandidate
                     )
                 } else {
-                    showGlassyConnectionFailure(
-                        glassyConnectionFailureMessage(for: error),
-                        machine: machine
+                    recordConnectionFailure(
+                        connectionFailure(for: error, machine: machine, candidates: candidates),
+                        for: machine
                     )
                 }
             }
@@ -1293,27 +1286,64 @@ struct ContentView<Session: RemoteSessionControlling,
         }
     }
 
-    private func glassyConnectionFailureMessage(for error: Error?) -> String {
-        guard let error else {
-            return String(localized: "Could not reach Glassy Desk. Keep the Mac awake and connect both devices to the same local network or a VPN such as Tailscale or WireGuard, then try again.")
+    private func connectionFailure(
+        for error: Error,
+        machine: SavedMachine,
+        candidates: [GlassyStreamEndpointCandidate]
+    ) -> MachineConnectionFailure {
+        if let sessionError = error as? GlassyStreamSessionError,
+           case .transport(.connectionFailed) = sessionError {
+            let addresses = candidates
+                .flatMap(\.allDirectAddresses)
+                .reduce(into: [GlassyStreamDirectAddress]()) { unique, address in
+                    if !unique.contains(address) { unique.append(address) }
+                }
+            var routes = addresses.map(\.displayValue)
+            if candidates.contains(where: { $0.source == .bonjour }) {
+                routes.insert(String(localized: "its nearby network address"), at: 0)
+            }
+            return .unresponsive(
+                triedRoutes: routes,
+                timeoutSeconds: Int(GlassyStreamRouteRace.timeout),
+                isMachineReachable: machineReachabilityStatuses[machine.id] == .reachable,
+                triedTailscale: addresses.contains(where: \.isRecognizedTailscaleAddress)
+            )
         }
 
-        let description = error.localizedDescription
-        guard let localizedError = error as? LocalizedError,
-              let suggestion = localizedError.recoverySuggestion,
-              !suggestion.isEmpty else {
-            return description
-        }
-        return "\(description)\n\n\(suggestion)"
+        let suggestion = (error as? LocalizedError)?.recoverySuggestion
+        return .other(
+            description: error.localizedDescription,
+            recoverySuggestion: suggestion?.isEmpty == false ? suggestion : nil
+        )
     }
 
-    private func showGlassyConnectionFailure(
-        _ message: String,
-        machine: SavedMachine? = nil
+    /// Shows a failure on the Mac's own card instead of in an alert, and
+    /// brings that card into view if the attempt started somewhere else,
+    /// such as Recents, a widget or a Shortcut.
+    private func recordConnectionFailure(
+        _ failure: MachineConnectionFailure,
+        for machine: SavedMachine
     ) {
-        glassyConnectionFailureMessage = message
-        glassyConnectionFailureMachine = machine
-        isGlassyConnectionFailurePresented = true
+        AppLog.ui.notice("Connection failed for '\(machine.displayName, privacy: .public)'; kind=\(String(describing: failure.kind), privacy: .public)")
+        guard store.contains(machine) else { return }
+
+        connectionFailures[machine.id] = failure
+
+        if currentSection != .hosts {
+            selectedSection = .hosts
+        }
+        if isSearching, !filteredMachines.contains(where: { $0.id == machine.id }) {
+            searchText = ""
+        }
+        failureScrollTarget = machine.id
+
+        AccessibilityNotification.Announcement(
+            "\(machine.displayName): \(failure.headline). \(failure.suggestion)"
+        ).post()
+    }
+
+    private func clearConnectionFailure(for machine: SavedMachine) {
+        connectionFailures[machine.id] = nil
     }
 
     private func pairingPromptMessage(for error: Error?) -> String? {
@@ -1338,6 +1368,7 @@ struct ContentView<Session: RemoteSessionControlling,
     }
 
     private func connectOrWake(to machine: SavedMachine, password: String) {
+        connectionFailures[machine.id] = nil
         guard machine.wakeOnLANAddress != nil,
               reachabilityStatus(for: machine) != .reachable else {
             connectUsingConfiguredMethod(to: machine, password: password)
@@ -1352,6 +1383,7 @@ struct ContentView<Session: RemoteSessionControlling,
     }
 
     private func startWakeAndConnect(to machine: SavedMachine, password: String) {
+        connectionFailures[machine.id] = nil
         guard let macAddress = machine.wakeOnLANAddress else {
             connectUsingConfiguredMethod(to: machine, password: password)
             return
@@ -1392,7 +1424,7 @@ struct ContentView<Session: RemoteSessionControlling,
             return
         } catch {
             AppLog.wakeOnLAN.error("Wake-on-LAN send failed for id=\(machine.id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
-            showWakeFailure("\(error.localizedDescription) Check that Local Network access is enabled and try again.")
+            recordConnectionFailure(.wakeNotSent(errorDescription: error.localizedDescription), for: machine)
             return
         }
 
@@ -1429,7 +1461,7 @@ struct ContentView<Session: RemoteSessionControlling,
         }
 
         AppLog.wakeOnLAN.warning("Machine did not become reachable after Wake-on-LAN; id=\(machine.id.uuidString, privacy: .public) attempts=\(self.wakeReachabilityAttemptCount, privacy: .public)")
-        showWakeFailure("The wake packet was sent, but \(machine.displayName) did not become reachable within one minute. Check that “Wake for network access” is enabled and that both devices are on the same local network.")
+        recordConnectionFailure(.didNotWake(machineName: machine.displayName), for: machine)
     }
 
     private func finishWakeAttempt(requestID: UUID) {
@@ -1454,11 +1486,6 @@ struct ContentView<Session: RemoteSessionControlling,
         wakeTask = nil
         wakeRequestID = nil
         wakingMachineID = nil
-    }
-
-    private func showWakeFailure(_ message: String) {
-        wakeFailureMessage = message
-        isWakeFailurePresented = true
     }
 
     // MARK: - Reachability
