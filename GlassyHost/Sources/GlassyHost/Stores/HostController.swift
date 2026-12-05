@@ -192,6 +192,10 @@ final class HostController {
 
     private var isPipelineRetryDeferred = false
 
+    /// The pending retry is waiting for a display that is off, not recovering
+    /// from a capture error, so viewers see the waiting message.
+    private var isWaitingForDisplay = false
+
     @ObservationIgnored
     private var pipelineGenerations = HostPipelineGenerationTracker()
 
@@ -532,6 +536,7 @@ final class HostController {
         quality: HostProtocol.StreamQuality
     ) async -> HostCapturePipelineStartResult {
         guard !isStreaming else { return .started }
+        isWaitingForDisplay = false
         guard allowsConnections else {
             return .terminalFailure
         }
@@ -583,6 +588,13 @@ final class HostController {
             return .terminalFailure
         }
         guard !displays.isEmpty else {
+            // ScreenCaptureKit lists no display while it is asleep. The lock
+            // screen turns the display off 30 seconds after the last activity,
+            // and explicit display sleep overrides the idle assertion, so the
+            // wake made when the viewer arrived may no longer hold. Ask again,
+            // as a remote user, before the retry looks for the display.
+            isWaitingForDisplay = true
+            remoteSessionPower.wakeDisplay()
             publishRuntimeStreamStatus(.displayUnavailable)
             return .retryableFailure
         }
@@ -787,7 +799,7 @@ final class HostController {
         } else if isStreaming {
             current = .streaming
         } else if isPipelineRetryDeferred {
-            current = .captureFailed
+            current = HostPipelineRetryPolicy.status(isWaitingForDisplay: isWaitingForDisplay)
         } else {
             current = streamingDemand.wantsCapture ? .starting : .stopped
         }
@@ -1241,7 +1253,7 @@ final class HostController {
         let attempt = pipelineRetryAttempt
         let delay = HostPipelineRetryPolicy.delay(forAttempt: attempt)
         isPipelineRetryDeferred = true
-        publishRuntimeStreamStatus(.captureFailed)
+        publishRuntimeStreamStatus(HostPipelineRetryPolicy.status(isWaitingForDisplay: isWaitingForDisplay))
         HostLog.capture.notice(
             "Retrying capture after transient pipeline failure (attempt \(attempt, privacy: .public))"
         )
@@ -1355,6 +1367,9 @@ final class HostController {
 
             if let failure = pendingPipelineFailure {
                 pendingPipelineFailure = nil
+                // ScreenCaptureKit stops a stream whose display went to sleep.
+                // Keep reporting the wait rather than a capture error.
+                isWaitingForDisplay = !isCaptureDisplayAvailable
                 await stopCapturePipeline(retiring: failure.generation)
                 fail(with: failure.error)
                 let effects = streamingDemand.captureStartFailed(
@@ -1572,6 +1587,11 @@ final class HostController {
         case .displayAvailabilityChanged(let isAvailable, let generation):
             guard pipelineGenerations.isCurrent(generation) else { return }
             isCaptureDisplayAvailable = isAvailable
+            if !isAvailable {
+                // Blank or suspended frames: the display went to sleep under
+                // a connected viewer, for example on the lock screen.
+                remoteSessionPower.wakeDisplay()
+            }
             updateRemoteInputAvailability()
             publishRuntimeStreamStatus(isStreaming ? .streaming : .starting)
         case .started:
@@ -1663,6 +1683,12 @@ struct HostInitialOnDemandStartPolicy: Sendable {
 }
 
 struct HostPipelineRetryPolicy: Sendable {
+    /// What viewers see while a retry is pending. A display that is off is
+    /// waited for, not reported as a failure.
+    static func status(isWaitingForDisplay: Bool) -> HostProtocol.StreamState {
+        isWaitingForDisplay ? .displayUnavailable : .captureFailed
+    }
+
     static func delay(forAttempt attempt: Int) -> Duration {
         switch max(1, attempt) {
         case 1:

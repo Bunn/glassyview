@@ -56,6 +56,8 @@ When macOS wakes, the host recreates its listener with the same pairing identity
 
 Wake-on-LAN is available for both Standard VNC and Fast Connection in the iPhone/iPad machine editor. Enter the network interface’s MAC address and enable **Wake for network access** on the Mac. Wake broadcasts normally need the same local network; Tailscale does not carry these broadcasts to an offline remote Mac. The companion must already be running in a logged-in user session. A powered-off Mac, unsupported closed-lid state, or FileVault screen before login cannot be fixed by restarting the stream.
 
+A locked Mac turns its display off 30 seconds after the last activity, and ScreenCaptureKit lists no display while it is off. While a device is connected and waiting, the host declares remote activity again on every capture retry and whenever frames go blank, so the device sees the lock screen and can type the Mac's password. See [Fast Connection to a locked Mac](../docs/md/locked-screen-wake-2026-12-05.md).
+
 See [sleep and wake verification](../docs/md/sleep-wake-recovery-2026-09-12.md) for the code findings, regression coverage, and physical acceptance checks.
 
 ## Connect remotely with Tailscale

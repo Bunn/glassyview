@@ -174,3 +174,9 @@ func pipelineRetryBackoff() {
     #expect(HostPipelineRetryPolicy.delay(forAttempt: 5) == .seconds(4))
     #expect(HostPipelineRetryPolicy.delay(forAttempt: 50) == .seconds(4))
 }
+
+@Test("A retry that waits for a sleeping display is reported as waiting, not as a capture failure")
+func pipelineRetryStatusWhileDisplayIsAsleep() {
+    #expect(HostPipelineRetryPolicy.status(isWaitingForDisplay: true) == .displayUnavailable)
+    #expect(HostPipelineRetryPolicy.status(isWaitingForDisplay: false) == .captureFailed)
+}

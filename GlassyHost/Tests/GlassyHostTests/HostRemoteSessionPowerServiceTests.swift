@@ -34,6 +34,20 @@ func remoteSessionPowerFollowsAuthenticatedViewers() {
     #expect(recorder.events.suffix(2) == ["release:100", "release:200"])
 }
 
+@Test("A viewer waiting on a display that slept again can wake it repeatedly with the tracked activity ID")
+@MainActor
+func remoteSessionPowerRewakesForWaitingViewer() {
+    let recorder = PowerAssertionRecorder()
+    let service = recorder.service()
+    service.update(authenticatedClientCount: 1, allowsConnections: true)
+    // The lock screen or explicit display sleep turned the display off again.
+    service.wakeDisplay()
+    service.wakeDisplay()
+    #expect(recorder.events == ["wake:0", "hold", "wake:200", "wake:200"])
+    // Holding the display assertion is not repeated; only activity is declared.
+    #expect(recorder.events.filter { $0 == "hold" }.count == 1)
+}
+
 @Test("Power assertion failures are retryable and shutdown releases every acquired assertion")
 @MainActor
 func remoteSessionPowerFailureAndShutdown() {
